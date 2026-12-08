@@ -1,157 +1,277 @@
 /**
- * 自定义 footer 渲染 — DESIGN.md §2
+ * 自定义 footer —— DESIGN.md §2
  *
- * M0 状态：简化版，先验证「替换成本段」管线能跑通。
- * TODO(M0)：对照 pi 内置 dist/modes/interactive/components/footer.js 的 render()
- * 逐行复刻三段布局（路径行 / 统计行 / 扩展状态行），包括：
- * - formatCwdForFooter 的 ~ 缩写、git 分支、会话名
- * - ↑↓R W CH 的 formatTokens 缩写与 0 值省略
- * - 上下文 % 的 70/90 阈值变色、(auto) 标记、压缩后 "?" 显示
- * - 右侧 (provider) 模型名 • thinking 级别、虚拟模型 → 路由
- * - 宽度不足时的截断策略（minPadding=2、右侧优先截断）
- * - 第三行 getExtensionStatuses() 按 key 排序
- * 本文件顶部注明移植所基于的 pi 版本号。
+ * 逐条对齐 pi 1.8.0 的 dist/modes/interactive/components/footer.js：
+ * - 统计口径：扫 ctx.sessionManager.getEntries()（整个会话，不是当前 branch），
+ *   累加 usage 条目 / assistant 消息 / 带 usage 的 toolResult / compaction+summary；
+ * - 统计结果按 (sessionId, leafId, entryCount, model) 缓存，避免每帧全扫；
+ * - 成本段换成 BalanceSource 的余额段，没有匹配 source 时回退内置 $cost / (sub)；
+ * - 上下文 %、thinking 级别、provider 前缀、扩展状态行、截断策略均与内置一致。
+ *
+ * 与内置版的三处已知差异（pi 没有给扩展暴露对应接口）：
+ * 1. 虚拟模型的 “→ 路由模型” 后缀不显示（扩展拿不到 session.routedModel，
+ *    而 assistant 消息的 responseModel 在 chatECNU 下经常与模型名不同，不能拿来近似）；
+ * 2. 实验特性标记 “xp” 不显示（areExperimentalFeaturesEnabled 未导出）；
+ * 3. 自动压缩标记 (auto) 用 pi.getSettings().compaction.enabled 近似。
  */
 
-import type { BalanceSource, BalanceView, SessionUsageTotals } from "./types.js";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { formatCwdForFooter, formatTokens, layoutStatsLine, sanitizeStatusText } from "./render.ts";
+import type { BalanceSource, BalanceView, SessionUsage, SourceEnv, UsageCall, UsageTotals } from "./types.ts";
 
-// 移植基线：pi-coding-agent 1.8.0（升级时对照内置 footer.js 检查漂移）
-const PI_BASELINE = "1.8.0";
+/** 移植基线：pi-coding-agent 1.8.0（升级时对照内置 footer.js 检查漂移） */
+export const PI_BASELINE = "1.8.0";
 
-export function installFooter(
-  _pi: any,
-  ctx: any,
-  sources: BalanceSource[],
-): void {
+export interface FooterInstallOptions {
+  sources: BalanceSource[];
+  env: SourceEnv;
+  /** 自动压缩是否开启（用于 (auto) 标记） */
+  autoCompactEnabled(): boolean;
+  /** 订阅制模型判断（用于回退时的 (sub) 后缀） */
+  isSubscriptionModel?(provider: string | undefined): boolean;
+}
+
+interface StatsCache {
+  sessionId: string;
+  leafId: string | null;
+  entryCount: number;
+  modelKey: string;
+  usage: SessionUsage;
+}
+
+export interface FooterHandle {
+  /** 数据变化后请求重绘（footer 只在下一帧读取快照） */
+  requestRender(): void;
+}
+
+export function installFooter(ctx: any, options: FooterInstallOptions): FooterHandle {
+  const { sources, env, autoCompactEnabled } = options;
+  let currentTui: any = null;
+
   ctx.ui.setFooter((tui: any, theme: any, footerData: any) => {
-    const unsub = footerData.onBranchChange?.(() => tui.requestRender());
+    currentTui = tui;
+    const unsubBranch = footerData.onBranchChange?.(() => tui.requestRender());
+    let cache: StatsCache | null = null;
+
+    const getUsage = (): SessionUsage => {
+      const sm = ctx.sessionManager;
+      const sessionId = sm.getSessionId();
+      const leafId = sm.getLeafId();
+      const entries = sm.getEntries();
+      const modelKey = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
+      if (
+        cache &&
+        cache.sessionId === sessionId &&
+        cache.leafId === leafId &&
+        cache.entryCount === entries.length &&
+        cache.modelKey === modelKey
+      ) {
+        return cache.usage;
+      }
+      const usage = scanUsage(entries);
+      cache = { sessionId, leafId, entryCount: entries.length, modelKey, usage };
+      return usage;
+    };
 
     return {
-      dispose: unsub,
+      dispose() {
+        unsubBranch?.();
+      },
       invalidate() {},
       render(width: number): string[] {
-        // --- 会话用量累加（与内置 footer 同口径：扫 branch；另按 provider 分桶） ---
-        let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0;
-        const byProvider = new Map<string, SessionUsageTotals>();
-        const fresh = (): SessionUsageTotals => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
-        const addTo = (t: SessionUsageTotals, u: any) => {
-          input += u.input ?? 0;
-          output += u.output ?? 0;
-          cacheRead += u.cacheRead ?? 0;
-          cacheWrite += u.cacheWrite ?? 0;
-          cost += u.cost?.total ?? 0;
-          t.input += u.input ?? 0;
-          t.output += u.output ?? 0;
-          t.cacheRead += u.cacheRead ?? 0;
-          t.cacheWrite += u.cacheWrite ?? 0;
-          t.cost += u.cost?.total ?? 0;
-        };
-        for (const e of ctx.sessionManager.getBranch()) {
-          if (e.type === "message" && e.message.role === "assistant") {
-            const u = (e.message as any).usage;
-            if (!u) continue;
-            addTo(fresh(), u); // 全局合计（占位对象丢弃，input/cost 等已并入外层变量）
-            const prov = (e.message as any).provider;
-            if (typeof prov === "string") {
-              let t = byProvider.get(prov);
-              if (!t) { t = fresh(); byProvider.set(prov, t); }
-              addTo(t, u);
-            }
-          } else if ((e.type === "compaction" || e.type === "branch_summary") && e.usage) {
-            addTo(fresh(), e.usage); // compaction 条目无 provider，只进全局合计
-          }
-        }
+        const usage = getUsage();
+        const state = ctx.model;
+        const contextUsage = ctx.getContextUsage?.();
+        const contextWindow = contextUsage?.contextWindow ?? state?.contextWindow ?? 0;
+        const contextPercentValue = contextUsage?.percent ?? 0;
+        const contextPercent = contextUsage?.percent !== null && contextUsage?.percent !== undefined
+          ? contextPercentValue.toFixed(1)
+          : "?";
 
-        // --- 成本段 → 余额段 ---
-        const model = ctx.model;
-        const source = sources.find((s) => s.matches(model));
-        const totals = byProvider.get(source?.id ?? "\0") ?? null;
-        let balanceText: string | null = null;
-        let tone: BalanceView["tone"] = "normal";
-        if (source) {
-          const credits = source.sessionCredits(totals);
-          const view = source.view();
-          if (view) {
-            balanceText = view.text;
-            tone = view.tone;
-          } else if (credits !== null) {
-            // quota 接口不可用时仍显示本地估算
-            balanceText = `本回 ${fmtCredits(credits)}cr · 余?`;
-            tone = "dim";
-          }
-        }
-
-        // --- 统计行（M0 简化版；M0 TODO 补全内置布局） ---
-        const fmt = (n: number) => (n < 1000 ? `${n}` : n < 1e6 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1e6).toFixed(1)}M`);
-        const statsParts: string[] = [];
-        if (input) statsParts.push(`↑${fmt(input)}`);
-        if (output) statsParts.push(`↓${fmt(output)}`);
-        if (cacheRead) statsParts.push(`R${fmt(cacheRead)}`);
-        if (cacheWrite) statsParts.push(`W${fmt(cacheWrite)}`);
-
-        const ctxUsage = ctx.getContextUsage?.();
-        if (ctxUsage) {
-          const pct = ctxUsage.percent !== null ? `${ctxUsage.percent.toFixed(1)}%` : "?";
-          statsParts.push(`${pct}/${fmt(ctxUsage.contextWindow ?? 0)}`);
-        }
-
-        const balanceSeg = balanceText ?? (cost ? `$${cost.toFixed(3)}` : "");
-        if (balanceSeg) statsParts.push(balanceSeg);
-
-        const statsLeft = theme.fg("dim", statsParts.join(" "));
-        const modelName = model?.id ?? "no-model";
-        let right = modelName;
-        if (model?.reasoning) {
-          const level = ctx.thinkingLevel ?? "off";
-          right = `${modelName} • ${level}`;
-        }
-        const providerCount = footerData.getAvailableProviderCount?.() ?? 1;
-        if (providerCount > 1 && model?.provider) right = `(${model.provider}) ${right}`;
-        const rightSeg = theme.fg("dim", right);
-
-        // --- 路径行 ---
-        let pwd = ctx.sessionManager.getCwd?.() ?? process.cwd();
-        const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
-        if (home && pwd.startsWith(home)) pwd = "~" + pwd.slice(home.length);
+        // --- 路径行：~/ 缩写 + git 分支 + 会话名 ---
+        let pwd = formatCwdForFooter(
+          ctx.sessionManager.getCwd?.() ?? ctx.cwd ?? process.cwd(),
+          process.env.HOME || process.env.USERPROFILE,
+        );
         const branch = footerData.getGitBranch?.();
         if (branch) pwd = `${pwd} (${branch})`;
         const sessionName = ctx.sessionManager.getSessionName?.();
         if (sessionName) pwd = `${pwd} • ${sessionName}`;
+        const pwdLine = truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."));
 
-        // --- 组装（M0 简化截断；M0 TODO 对齐内置的右侧优先截断策略） ---
-        const statsWidth = visibleWidth(statsLeft);
-        const rightWidth = visibleWidth(rightSeg);
-        let statsLine = statsLeft;
-        if (statsWidth + 2 + rightWidth <= width) {
-          statsLine = statsLeft + " ".repeat(width - statsWidth - rightWidth) + rightSeg;
+        // --- 统计行左侧：token 统计 ---
+        const parts: Array<{ text: string; dim: boolean }> = [];
+        const t = usage.total;
+        if (t.input) parts.push({ text: `↑${formatTokens(t.input)}`, dim: true });
+        if (t.output) parts.push({ text: `↓${formatTokens(t.output)}`, dim: true });
+        if (t.cacheRead) parts.push({ text: `R${formatTokens(t.cacheRead)}`, dim: true });
+        if (t.cacheWrite) parts.push({ text: `W${formatTokens(t.cacheWrite)}`, dim: true });
+        if ((t.cacheRead > 0 || t.cacheWrite > 0) && usage.latestCacheHitRate !== undefined) {
+          parts.push({ text: `CH${usage.latestCacheHitRate.toFixed(1)}%`, dim: true });
         }
 
-        const lines = [truncate(theme.fg("dim", pwd), width), statsLine];
+        // --- 成本段位置：余额段（无 source 时回退内置 $cost / (sub)） ---
+        const source = sources.find((s) => s.matches(state));
+        let balance: BalanceView | null = null;
+        if (source) {
+          source.ensureFresh(env);
+          balance = source.render(env, usage);
+        }
+        if (balance) {
+          const tone = balance.tone ?? "normal";
+          const colored =
+            tone === "warning" ? theme.fg("warning", balance.text)
+            : tone === "error" ? theme.fg("error", balance.text)
+            : tone === "dim" ? theme.fg("dim", balance.text)
+            : balance.text;
+          parts.push({ text: colored, dim: tone === "normal" });
+        } else {
+          const usingSubscription =
+            state?.provider === "kimi-coding" || options.isSubscriptionModel?.(state?.provider) === true;
+          if (t.cost || usingSubscription) {
+            parts.push({
+              text: `$${t.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`,
+              dim: true,
+            });
+          }
+        }
 
-        // --- 扩展状态行（与内置一致：按 key 排序） ---
+        // --- 上下文 %：>90 error，>70 warning，压缩后显示 ? ---
+        const autoIndicator = autoCompactEnabled() ? " (auto)" : "";
+        const contextPercentDisplay =
+          contextPercent === "?"
+            ? `?/${formatTokens(contextWindow)}${autoIndicator}`
+            : `${contextPercent}%/${formatTokens(contextWindow)}${autoIndicator}`;
+        const contextColored =
+          contextPercentValue > 90
+            ? theme.fg("error", contextPercentDisplay)
+            : contextPercentValue > 70
+              ? theme.fg("warning", contextPercentDisplay)
+              : contextPercentDisplay;
+        parts.push({ text: contextColored, dim: contextPercentValue <= 70 });
+
+        // 逐段上 dim：内置版是把整段套进 dim，中间被彩色段的 reset 冲掉；
+        // 这里逐段着色，视觉等价且不依赖 reset 顺序。
+        let statsLeft = parts.map((p) => (p.dim ? theme.fg("dim", p.text) : p.text)).join(" ");
+        if (visibleWidth(statsLeft) > width) {
+          statsLeft = truncateToWidth(statsLeft, width, "...");
+        }
+
+        // --- 右侧：模型名 + thinking 级别，多 provider 时加 (provider) ---
+        const modelName = state?.id || "no-model";
+        let rightSideWithoutProvider = modelName;
+        if (state?.reasoning) {
+          const thinkingLevel = ctx.thinkingLevel || "off";
+          rightSideWithoutProvider =
+            thinkingLevel === "off" ? `${modelName} • thinking off` : `${modelName} • ${thinkingLevel}`;
+        }
+        let rightSide = rightSideWithoutProvider;
+        if (footerData.getAvailableProviderCount?.() > 1 && state) {
+          rightSide = `(${state.provider}) ${rightSideWithoutProvider}`;
+          const statsLeftWidth = visibleWidth(statsLeft);
+          if (statsLeftWidth + 2 + visibleWidth(rightSide) > width) {
+            rightSide = rightSideWithoutProvider;
+          }
+        }
+        const rightColored = theme.fg("dim", rightSide);
+
+        const statsLine = layoutStatsLine(statsLeft, rightColored, width);
+        const lines = [pwdLine, statsLine];
+
+        // --- 扩展状态行：按 key 排序 + 压成单行 ---
         const statuses = footerData.getExtensionStatuses?.();
         if (statuses && statuses.size > 0) {
-          const sorted = Array.from(statuses.values());
-          lines.push(truncate(sorted.join(" "), width));
+          const sorted = Array.from(statuses.entries() as Iterable<[string, string]>)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([, text]) => sanitizeStatusText(text));
+          lines.push(truncateToWidth(sorted.join(" "), width, theme.fg("dim", "...")));
         }
-
         return lines;
       },
     };
   });
+
+  return {
+    requestRender() {
+      currentTui?.requestRender?.();
+    },
+  };
 }
 
-function fmtCredits(n: number): string {
-  if (n < 10) return n.toFixed(1);
-  if (n < 1000) return `${Math.round(n)}`;
-  return `${(n / 1000).toFixed(1)}k`;
+/**
+ * 扫会话条目，产出与内置 footer 同口径的用量。
+ * 这里刻意不缓存、不做 I/O，纯函数，单测直接喂假的 entries。
+ */
+export function scanUsage(entries: readonly any[]): SessionUsage {
+  const total = createTotals();
+  const byProvider = new Map<string, UsageTotals>();
+  const calls: UsageCall[] = [];
+  let latestCacheHitRate: number | undefined;
+
+  const add = (bucket: UsageTotals, usage: any) => {
+    bucket.input += usage.input ?? 0;
+    bucket.output += usage.output ?? 0;
+    bucket.cacheRead += usage.cacheRead ?? 0;
+    bucket.cacheWrite += usage.cacheWrite ?? 0;
+    bucket.cost += usage.cost?.total ?? 0;
+  };
+  const bucketFor = (provider: string): UsageTotals => {
+    let b = byProvider.get(provider);
+    if (!b) {
+      b = createTotals();
+      byProvider.set(provider, b);
+    }
+    return b;
+  };
+  const call = (entry: any, provider: string | undefined, model: string | undefined, usage: any) => {
+    calls.push({
+      timestamp: parseTimestamp(entry?.timestamp),
+      provider,
+      model,
+      input: usage.input ?? 0,
+      output: usage.output ?? 0,
+      cacheRead: usage.cacheRead ?? 0,
+      cacheWrite: usage.cacheWrite ?? 0,
+      cost: usage.cost?.total ?? 0,
+    });
+  };
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "usage") {
+      const provider = typeof entry.provider === "string" ? entry.provider : undefined;
+      add(total, entry.usage ?? {});
+      if (provider) add(bucketFor(provider), entry.usage ?? {});
+      call(entry, provider, typeof entry.model === "string" ? entry.model : undefined, entry.usage ?? {});
+    } else if (entry.type === "message" && entry.message?.role === "assistant") {
+      const msg = entry.message;
+      const usage = msg.usage;
+      if (!usage) continue;
+      add(total, usage);
+      const provider = typeof msg.provider === "string" ? msg.provider : undefined;
+      if (provider) add(bucketFor(provider), usage);
+      call(entry, provider, msg.responseModel ?? msg.model, usage);
+      const promptTokens = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+      latestCacheHitRate = promptTokens > 0 ? ((usage.cacheRead ?? 0) / promptTokens) * 100 : undefined;
+    } else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
+      add(total, entry.message.usage);
+    } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+      add(total, entry.usage);
+    }
+  }
+
+  return { total, byProvider, calls, latestCacheHitRate };
 }
 
-function visibleWidth(s: string): number {
-  // TODO: 用 @earendil-works/pi-tui 的 visibleWidth/truncateToWidth（骨架先占位）
-  return s.replace(/\u001b\[[0-9;]*m/g, "").length;
+function createTotals(): UsageTotals {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 }
 
-function truncate(s: string, width: number): string {
-  return visibleWidth(s) > width ? s.slice(0, Math.max(0, width - 1)) + "…" : s;
+function parseTimestamp(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return Date.now();
 }
