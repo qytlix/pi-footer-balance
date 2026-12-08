@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { scanUsage } from "../footer.ts";
+import { installFooter, scanUsage } from "../footer.ts";
 
 const usage = (input: number, output: number, cacheRead = 0, cacheWrite = 0, cost = 0) => ({
   input,
@@ -36,6 +36,27 @@ test("scanUsage 给出最近一条 assistant 的缓存命中率", () => {
   ];
   const result = scanUsage(entries);
   assert.equal(result.latestCacheHitRate, 50);
+});
+
+test("installFooter 的 handle 暴露 getUsage，供 /balance 复用同一份用量快照", () => {
+  const entries = [
+    { type: "message", timestamp: "2026-12-08T06:00:00Z", message: { role: "assistant", provider: "chatECNU", model: "ecnu-max", usage: usage(100, 10, 0, 0, 1.5) } },
+  ];
+  const ctx = {
+    sessionManager: { getSessionId: () => "s1", getLeafId: () => "leaf1", getEntries: () => entries },
+    model: { provider: "chatECNU", id: "ecnu-max" },
+    ui: { setFooter: (_factory: any) => {} },
+  };
+  const handle = installFooter(ctx, {
+    sources: [],
+    env: { model: ctx.model, now: () => 0, getAuth: async () => undefined },
+    autoCompactEnabled: () => false,
+  });
+  const result = handle.getUsage();
+  assert.equal(result.total.cost, 1.5);
+  assert.equal(result.calls.length, 1);
+  // 缓存命中：再取一次是同一份引用
+  assert.equal(handle.getUsage(), result);
 });
 
 test("scanUsage 对残缺条目宽容", () => {

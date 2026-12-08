@@ -118,6 +118,8 @@ export default function (pi: ExtensionAPI) {
     async handler(_args, commandCtx) {
       if (commandCtx) ctx = commandCtx;
       const currentEnv = env();
+      // 复用 footer 的用量快照，保证详情的"本会话消耗"与 footer 的"本回"同口径
+      const usage = footer?.getUsage() ?? null;
       const matched = sources.filter((s) => s.matches(ctx?.model));
       const lines: string[] = [];
       if (matched.length === 0) {
@@ -128,12 +130,12 @@ export default function (pi: ExtensionAPI) {
             : "当前没有激活模型，footer 保持 $cost 显示",
         );
         for (const s of sources) {
-          lines.push(...s.describe(currentEnv, null));
+          lines.push(...s.describe(currentEnv, usage));
         }
       } else {
         for (const source of matched) {
           await source.refresh(currentEnv);
-          lines.push(...source.describe(currentEnv, null));
+          lines.push(...source.describe(currentEnv, usage));
         }
       }
       footer?.requestRender();

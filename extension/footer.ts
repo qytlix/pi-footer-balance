@@ -42,36 +42,38 @@ interface StatsCache {
 export interface FooterHandle {
   /** 数据变化后请求重绘（footer 只在下一帧读取快照） */
   requestRender(): void;
+  /** 会话用量快照；/balance 命令复用，保证详情与 footer 显示同口径 */
+  getUsage(): SessionUsage;
 }
 
 export function installFooter(ctx: any, options: FooterInstallOptions): FooterHandle {
   const { sources, env, autoCompactEnabled } = options;
   let currentTui: any = null;
+  let cache: StatsCache | null = null;
+
+  const getUsage = (): SessionUsage => {
+    const sm = ctx.sessionManager;
+    const sessionId = sm.getSessionId();
+    const leafId = sm.getLeafId();
+    const entries = sm.getEntries();
+    const modelKey = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
+    if (
+      cache &&
+      cache.sessionId === sessionId &&
+      cache.leafId === leafId &&
+      cache.entryCount === entries.length &&
+      cache.modelKey === modelKey
+    ) {
+      return cache.usage;
+    }
+    const usage = scanUsage(entries);
+    cache = { sessionId, leafId, entryCount: entries.length, modelKey, usage };
+    return usage;
+  };
 
   ctx.ui.setFooter((tui: any, theme: any, footerData: any) => {
     currentTui = tui;
     const unsubBranch = footerData.onBranchChange?.(() => tui.requestRender());
-    let cache: StatsCache | null = null;
-
-    const getUsage = (): SessionUsage => {
-      const sm = ctx.sessionManager;
-      const sessionId = sm.getSessionId();
-      const leafId = sm.getLeafId();
-      const entries = sm.getEntries();
-      const modelKey = `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
-      if (
-        cache &&
-        cache.sessionId === sessionId &&
-        cache.leafId === leafId &&
-        cache.entryCount === entries.length &&
-        cache.modelKey === modelKey
-      ) {
-        return cache.usage;
-      }
-      const usage = scanUsage(entries);
-      cache = { sessionId, leafId, entryCount: entries.length, modelKey, usage };
-      return usage;
-    };
 
     return {
       dispose() {
@@ -195,6 +197,7 @@ export function installFooter(ctx: any, options: FooterInstallOptions): FooterHa
     requestRender() {
       currentTui?.requestRender?.();
     },
+    getUsage,
   };
 }
 
