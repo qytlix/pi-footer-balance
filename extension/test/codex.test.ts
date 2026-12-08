@@ -31,7 +31,7 @@ test("ingestHeaders 解析 5h/7d 百分比与重置时间", () => {
   assert.equal(snapshot?.primary?.resetAt, 1000 + 600_000);
   assert.equal(snapshot?.secondary?.resetAt, Date.parse("2026-12-12T00:00:00Z"));
   assert.equal(snapshot?.credits?.balance, 120);
-  assert.equal(source.render(env, null)?.text, "5h 43% · 7d 18%");
+  assert.equal(source.render(env, null)?.text, "5h 58% · 7d 82%");
   assert.equal(source.render(env, null)?.tone, "normal");
 });
 
@@ -62,7 +62,7 @@ test("ingestStreamEvent 能从流事件里认出 rate_limits", () => {
     },
     1000,
   );
-  assert.equal(source.render(env, null)?.text, "5h 12% · 7d 3%");
+  assert.equal(source.render(env, null)?.text, "5h 88% · 7d 97%");
 });
 
 test("ingestStreamEvent 适配实测的 codex.rate_limits 结构", () => {
@@ -87,7 +87,7 @@ test("ingestStreamEvent 适配实测的 codex.rate_limits 结构", () => {
   assert.equal(snapshot?.primary?.resetAt, 1796718000 * 1000);
   assert.equal(snapshot?.credits?.balance, 120.5);
   assert.equal(snapshot?.promo, "限时双倍");
-  assert.equal(source.render(env, null)?.text, "5h 22% · 7d 8%");
+  assert.equal(source.render(env, null)?.text, "5h 79% · 7d 92%");
 });
 
 test("endpoint 模式解析响应并按 TTL 节流", async () => {
@@ -111,7 +111,7 @@ test("endpoint 模式解析响应并按 TTL 节流", async () => {
   source.ensureFresh(e); // TTL 内不再请求
   await Promise.resolve();
   assert.equal(hits, 1);
-  assert.equal(source.render(e, null)?.text, "5h 30% · 7d 7%");
+  assert.equal(source.render(e, null)?.text, "5h 70% · 7d 93%");
 });
 
 test("headers 模式下 ensureFresh 不发请求", async () => {
