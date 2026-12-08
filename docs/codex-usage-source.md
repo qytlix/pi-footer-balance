@@ -55,6 +55,7 @@
 ## 已知限制
 
 - WebSocket 连接刚建立、还没收到 `codex.rate_limits` 时没有数据，footer 显示 `5h? · 7d?`（dim）。
+- 服务端给的是 `used_percent`，footer 展示的是剩余量（`100 - used_percent`），`/balance` 里两者都给。
 - 百分比是服务端口径，本扩展不做本地推算。
 - 若上游改了事件名或字段，source 会退回占位文本，不会崩：`parseRateWindow` 认不出结构就忽略该事件。
 

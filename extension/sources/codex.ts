@@ -172,17 +172,22 @@ export class CodexBalanceSource implements BalanceSource {
 
   render(_env: SourceEnv, _usage: SessionUsage | null): BalanceView | null {
     if (!this.snapshot) return { text: "5h? · 7d?", tone: "dim" };
+    // 展示剩余百分比：服务端给的是已用百分比，这里换算成 100 - used。
     const segments: string[] = [];
-    if (this.snapshot.primary) segments.push(`5h ${Math.round(this.snapshot.primary.usedPercent)}%`);
-    if (this.snapshot.secondary) segments.push(`7d ${Math.round(this.snapshot.secondary.usedPercent)}%`);
+    const remaining = (w: RateWindow | null): number | null => (w ? Math.max(0, 100 - w.usedPercent) : null);
+    const primaryRemaining = remaining(this.snapshot.primary);
+    const secondaryRemaining = remaining(this.snapshot.secondary);
+    if (primaryRemaining !== null) segments.push(`5h ${Math.round(primaryRemaining)}%`);
+    if (secondaryRemaining !== null) segments.push(`7d ${Math.round(secondaryRemaining)}%`);
     if (segments.length === 0) return { text: "5h? · 7d?", tone: "dim" };
 
-    const worst = Math.max(
-      this.snapshot.primary?.usedPercent ?? 0,
-      this.snapshot.secondary?.usedPercent ?? 0,
+    // 剩余越少越危险
+    const lowestRemaining = Math.min(
+      primaryRemaining ?? 100,
+      secondaryRemaining ?? 100,
     );
     const tone: BalanceView["tone"] =
-      this.state !== "ok" ? "dim" : worst >= 90 ? "error" : worst >= 75 ? "warning" : "normal";
+      this.state !== "ok" ? "dim" : lowestRemaining <= 10 ? "error" : lowestRemaining <= 25 ? "warning" : "normal";
     return { text: segments.join(" · "), tone };
   }
 
@@ -204,7 +209,7 @@ export class CodexBalanceSource implements BalanceSource {
       const describeWindow = (label: string, w: RateWindow | null) => {
         if (!w) return;
         const reset = w.resetAt ? ` · 重置 ${new Date(w.resetAt).toLocaleString("zh-CN", { hour12: false })}` : "";
-        lines.push(`  ${label}：已用 ${w.usedPercent.toFixed(1)}%${reset}`);
+        lines.push(`  ${label}：剩余 ${(100 - w.usedPercent).toFixed(1)}%（已用 ${w.usedPercent.toFixed(1)}%）${reset}`);
       };
       describeWindow("5 小时窗口", this.snapshot.primary);
       describeWindow("7 天窗口", this.snapshot.secondary);
