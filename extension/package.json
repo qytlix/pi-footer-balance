@@ -1,11 +1,21 @@
 {
   "name": "pi-footer-balance",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Replace the pi footer cost segment with per-provider balance/quota display (chatECNU credits, Codex 5h/7d windows)",
   "type": "module",
-  "keywords": ["pi-package", "pi-extension"],
+  "keywords": [
+    "pi-package",
+    "pi-extension"
+  ],
+  "license": "MIT",
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "link-dev": "node scripts/link-dev.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
