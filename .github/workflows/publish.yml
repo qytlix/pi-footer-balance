@@ -1,0 +1,38 @@
+# push v* tag 时自动测试并发布到 npm。
+# 认证走 npm trusted publishing（OIDC）：workflow 不存任何 token，
+# 需要先在 npmjs.com 的包设置里把本仓库和 publish.yml 配成 trusted publisher。
+name: publish
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write # npm trusted publishing 签发 OIDC token 所需
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # 测试只依赖 pi-tui（footer/render 的运行时 import）；
+      # pi-coding-agent 仅 index.ts 使用，测试不经过它，不必安装。
+      - name: Install test dependency
+        working-directory: extension
+        run: npm install --no-save @earendil-works/pi-tui
+
+      - name: Test
+        working-directory: extension
+        run: npm test
+
+      - name: Publish to npm
+        working-directory: extension
+        run: npm publish

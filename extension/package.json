@@ -12,6 +12,14 @@
     "pi-extension"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qytlix/pi-footer-balance.git"
+  },
+  "homepage": "https://github.com/qytlix/pi-footer-balance#readme",
+  "bugs": {
+    "url": "https://github.com/qytlix/pi-footer-balance/issues"
+  },
   "pi": {
     "extensions": [
       "./index.ts"
