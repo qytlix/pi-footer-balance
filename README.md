@@ -101,7 +101,11 @@ npm test           # node --test test/*.test.ts
 
 ## 分支与发布
 
-`main` 是发布分支，开发在 `feat/*` 分支上进行，完成后合回 `main` 并打 tag。
+`main` 是发布分支，开发在 `feat/*` 分支上进行，完成后合回 `main`。
+
+发布流程：改 `extension/package.json` 版本号并提交，打 `v<版本>` tag 并推送，GitHub Actions 自动跑测试并发布到 npm（`.github/workflows/publish.yml`）。认证用 npm trusted publishing（OIDC），workflow 里不存 token；首次发布前需在 npmjs.com 的包设置里把本仓库和 publish.yml 配成 trusted publisher。
+
+npm 页面的说明文字取自 `extension/README.md`，仓库首页展示根目录的这份 README，两者各自维护。
 
 ## 前身
 
