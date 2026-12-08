@@ -14,29 +14,66 @@ pi 的 footer 中，把**成本段**（`$0.123` / `(sub)`）换成**余额展示
   - **chatECNU**：显示本次会话消耗的 credits、剩余 credits（如 `本回 12.4cr · 余 24.9k/25k`）
   - 其他 provider（llama-local 等）：无额度概念，保持原样显示 `$cost`
 
-## 可行性结论
+## 实现状态
 
 | 部分 | 结论 |
 |---|---|
-| 替换 footer 成本段 | ✅ `ctx.ui.setFooter()` 可整体替换 footer，官方有 `custom-footer.ts` 示例；代价是要移植内置 footer 的渲染逻辑（见 DESIGN.md §2） |
-| chatECNU 本次消耗 | ✅ 扫 `ctx.sessionManager.getBranch()` 累加 assistant 消息的 `usage.cost`；models.json 里 chatECNU 的 cost 单价已按 credits/1M 设置，数值上≈credits（待验证，见 DESIGN.md §4.2） |
-| chatECNU 剩余额度 | ✅ `GET https://chat.ecnu.edu.cn/open/api/v1/quota`（Bearer = models.json 里的 apiKey），返回 7 天窗口 limit/used/remaining/reset_at + 资源包。EduWork 华师版插件就是这么做的（源码在 ~/Documents/github/EduWork-ECNU/edition/plugins/ecnu-account-resources/） |
-| Codex 5h/7d 额度 | ⚠️ 数据源待验证。pi 的 codex provider 默认 WebSocket 传输，`after_provider_response` 头事件不触发；候选方案见 DESIGN.md §5 |
+| 替换 footer 成本段 | ✅ 完成。`ctx.ui.setFooter()` 整体替换，逐条复刻 pi 1.8.0 内置 footer 的渲染（见 DESIGN.md §2 差异清单） |
+| chatECNU 本次消耗 | ✅ 完成。pi 的 `usage.cost` 就是 tokens/1e6 × models.json 单价（已核对 pi-ai 源码），而 chatECNU 单价按 credits/1M 填，所以数值即 credits；峰时按消息时间戳 ×2 |
+| chatECNU 剩余额度 | ✅ 完成。`GET /open/api/v1/quota` 实测 200，Bearer 用 pi 解析出的 provider 凭据 |
+| Codex 5h/7d 额度 | ✅ 完成。`provider_stream_event` 的 `codex.rate_limits` 事件（WebSocket 传输也会发），见 docs/codex-usage-source.md |
+
+## 显示效果
+
+```
+chatECNU：本回 12.4cr · 余 24.8k/25k
+codex：   5h 42% · 7d 18%
+其他：    保持内置 $0.123 / (sub)
+```
+
+低余额时变色：剩余 ≤10% 黄、≤2% 红；Codex 用量 ≥75% 黄、≥90% 红。
+
+## 配置
+
+`~/.pi/agent/footer-balance.json`（可选，全部有默认值）：
+
+```json
+{
+  "enabled": true,
+  "chatECNU": {
+    "quotaTtlSeconds": 60,
+    "showSessionCredits": true,
+    "warningPercent": 10,
+    "errorPercent": 2,
+    "peak": { "enabled": true, "multiplier": 2, "startHour": 8, "endHour": 22 }
+  },
+  "openaiCodex": { "enabled": true, "source": "headers" }
+}
+```
+
+`/balance` 命令：强制刷新并打印窗口、资源包、重置时间、本会话消耗与最近一次失败原因。
 
 ## 目录结构
 
 ```
 pi-footer-balance/
-├── README.md          # 本文件
-├── DESIGN.md          # 详细设计框架
-└── extension/         # 扩展骨架（可直接加载开发）
+├── README.md
+├── DESIGN.md
+├── docs/
+│   └── codex-usage-source.md   # Codex 额度数据源的调查结论
+└── extension/
     ├── package.json
-    ├── index.ts       # 入口：注册 /balance 命令、装 footer、挂事件
-    ├── footer.ts      # 自定义 footer 渲染（M0 从内置版移植）
-    ├── types.ts       # BalanceSource 接口
-    └── sources/
-        ├── chatecnu.ts  # chatECNU 余额源（/quota 轮询 + 会话 credits 估算）
-        └── codex.ts     # Codex 额度源（占位，待调查）
+    ├── index.ts        # 入口：装配 source、装 footer、事件、/balance
+    ├── footer.ts       # 复刻内置 footer + 会话用量扫描
+    ├── render.ts       # 纯函数：formatTokens / cwd 缩写 / 左右拼接 / 截断
+    ├── settings.ts     # 配置读取与默认值
+    ├── types.ts        # BalanceSource 接口
+    ├── sources/
+    │   ├── chatecnu.ts # /quota + 会话 credits（含峰谷修正）
+    │   └── codex.ts    # codex.rate_limits 流事件 / 响应头 / 可选端点
+    ├── scripts/
+    │   └── link-dev.mjs # 开发用：链接 pi 自带的 pi-tui
+    └── test/           # node --test 单测
 ```
 
 ## 开发加载方式
@@ -49,13 +86,30 @@ ln -s ~/Documents/Ideas/pi-footer-balance/extension ~/.pi/agent/extensions/foote
 pi install ~/Documents/Ideas/pi-footer-balance/extension
 ```
 
-（两种方式的精确行为以 pi docs/packages.md、docs/extensions.md 为准，M0 时验证。）
+两种方式都需要重启 pi 才会加载新扩展。
+
+## 开发与测试
+
+```bash
+cd extension
+npm run link-dev   # 链接 pi 自带的 @earendil-works/pi-tui，供 node --test 解析
+npm test           # node --test test/*.test.ts
+```
+
+单测覆盖：数字缩写、home 缩写、左右拼接与截断、会话用量扫描、quota 宽容解析、峰谷判定、
+余额着色、Codex 事件/响应头解析、失败降级与 TTL 节流。
+
+## 分支与发布
+
+`main` 是发布分支，开发在 `feat/*` 分支上进行，完成后合回 `main` 并打 tag。
 
 ## 前身
 
 `~/Documents/Ideas/chatECNU usage/` 里有个 2026-07 的 cookie 版脚本（ecnu-usage.sh，走 aiconsole.ecnu.edu.cn）。
 新方案用 API key 直连 `/open/api/v1/quota`，更干净，旧脚本仅作参考。
 
-## 下一步
+## 已知限制
 
-从 DESIGN.md §7 的里程碑 M0 开始：先让自定义 footer 完整复刻内置版（只把成本段挖空），验证布局/截断/颜色一致，再接数据源。
+- WebSocket 会话刚建立、还没收到 `codex.rate_limits` 时没有额度数据，显示 `5h? · 7d?`。
+- 虚拟模型的路由后缀（`→ model`）和实验特性标记 `xp` 不显示：pi 没有把对应接口暴露给扩展。
+- 峰谷规则（工作日北京时间 8–22 点 ×2）写在配置里，官方改规则时需要改配置。

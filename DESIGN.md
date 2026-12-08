@@ -20,11 +20,19 @@ pi 内置 footer 在 `dist/modes/interactive/components/footer.js`，三段结�
 扩展 API：`ctx.ui.setFooter((tui, theme, footerData) => ({ render(width), invalidate(), dispose?() }))`，`setFooter(undefined)` 还原。
 `footerData` 提供 `getGitBranch()`、`getExtensionStatuses()`、`onBranchChange()`。
 
-**做法**：把内置 footer.js 的 render 逻辑移植到 `footer.ts`（它是压缩产物，但逻辑不复杂，核心就是拼字符串+截断+着色），只把成本段的生成换成调用 `BalanceSource`。
+**做法**：把内置 footer.js 的 render 逻辑移植到 `footer.ts`，只把成本段的生成换成调用 `BalanceSource`。
 
-**上下文%来源**：`ctx.getContextUsage()`（扩展 ctx 上有，返回 percent/contextWindow，压缩后为 null 时显示 `?`）。
-**token 统计来源**：遍历 `ctx.sessionManager.getBranch()`，累加 assistant 消息的 `usage.{input,output,cacheRead,cacheWrite,cost}`，与内置逻辑一致（含 compaction/branch_summary 条目的 usage）。
-**自动压缩标记**：内置版读 `autoCompactEnabled`；扩展侧若拿不到，可从 settings 的 `compaction.enabled` 近似，或先不显示 `(auto)`（M0 验证有什么可拿）。
+与内置版的差异（pi 没有给扩展暴露对应接口，全部集中记录在 `extension/footer.ts` 顶部）：
+
+1. 虚拟模型的 `→ 路由模型` 后缀不显示：扩展拿不到 `session.routedModel`；而 assistant 消息的 `responseModel` 在 chatECNU 下经常与模型名不同（如 `ecnu-max` 实际回 `deepseek-flash`），不能拿来近似。
+2. 实验特性标记 `xp` 不显示：`areExperimentalFeaturesEnabled` 没有导出。
+3. 自动压缩标记 `(auto)` 用 `pi.getSettings().compaction.enabled` 近似。
+
+其余（路径行、token 统计、CH 命中率、上下文 %、thinking 级别、provider 前缀、截断策略、扩展状态行）逐条对齐 1.8.0 的内置实现。
+
+**上下文%来源**：`ctx.getContextUsage()`，压缩后 `percent` 为 null 时显示 `?`。
+**token 统计来源**：`ctx.sessionManager.getEntries()`（整个会话，不是当前 branch），累加四类条目：`type === "usage"`、assistant 消息、带 `usage` 的 toolResult、带 `usage` 的 compaction/branch_summary。结果按 `(sessionId, leafId, entryCount, model)` 缓存，避免每帧全扫。
+**自动压缩标记**：`pi.getSettings().compaction.enabled`。
 
 ## 3. 架构
 
@@ -82,10 +90,8 @@ interface BalanceSource {
 
 两条路，M1 先走 A，B 作为 M3 修正：
 
-- **A（直接用 pi 的 cost）**：models.json 里 chatECNU 的 cost 已按 credits/1M 设置（max: 300/1200/30，plus: 80/320/8），pi 算出的 `usage.cost.total` 数值上就等于 credits（谷价口径）。累加 branch 上 chatECNU 的 assistant 消息即可。
-  - ⚠️ 待验证假设：pi 内部 cost = tokens/1M × 单价（M0 时用一条真实消息核对 footer 成本段数值与手算）
-  - ⚠️ 峰时（工作日北京时间 8:00–22:00）官方扣 2 倍，pi 不知道 → A 口径在峰时会**低估一半**
-- **B（本地重算，M3 可选）**：拿每条 assistant 消息的 usage token 数 × 单价 × 峰谷系数（按消息时间戳判北京时间工作日 8–22 点），得到更准的"官方会扣多少"。单价表放扩展配置里，注明生效日期。
+- **A（直接用 pi 的 cost）**：已验证。pi-ai 的 `models.js` 里 cost 就是 `tokens/1e6 × models.json 单价`，而 chatECNU 的单价本来按 credits/1M 填（max: 300/1200/30，plus: 80/320/8），所以 `usage.cost.total` 的数值就是 credits。
+- **B（峰谷修正，已实现）**：每条消息的 cost × 峰谷系数。峰时按消息时间戳判北京时间工作日 [8, 22) 点，系数 2。因为 pi 已经用同一套单价算过 cost，**不需要另存单价表**，修正只是乘法，不会和 models.json 漂移。
 
 展示：`本回 {credits}cr`（sessionUsage 为 0 时显示 `本回 0cr` 或省略，M0 定）。
 
@@ -115,21 +121,27 @@ interface BalanceSource {
 3. **WS 帧内事件**：`provider_stream_event` 能看原始流事件，若 Codex 的 WS 响应里带 rate_limit 事件则顺手抓。**验证步骤**：临时扩展 dump WS 事件类型清单。
 4. **兜底**：都拿不到 → Codex 模型保持 `(sub)` 显示，本扩展只服务 chatECNU（愿望打 6 折，但 footer 框架仍然成立）。
 
-**M2 的产出应该是一个调查结论**（哪个方案可行、头/端点长什么样），再定实现。
+**M2 结论（已实测，详见 `docs/codex-usage-source.md`）**：`provider_stream_event` 里有 `codex.rate_limits` 事件，WebSocket 传输也会发，字段为 `rate_limits.{primary,secondary}.{used_percent,window_minutes,reset_after_seconds,reset_at}` 加同级的 `credits.balance`、`promo`。实现走这条被动路径；响应头抓取（仅 SSE 触发）留作兜底；主动打 backend 端点因为需要把 token 发给非公开接口，放弃。
 
 ## 6. 配置与命令
 
-settings.json（或扩展自己的配置文件）：
+配置文件 `~/.pi/agent/footer-balance.json`（项目级 `.pi/footer-balance.json` 在项目受信任时生效；`pi.getSettings().footerBalance` 如果未被 schema 丢弃也认）：
 
 ```json
 {
-  "footerBalance": {
-    "enabled": true,
-    "chatECNU": { "quotaTtlSeconds": 60, "showSessionCredits": true },
-    "openaiCodex": { "enabled": false }
-  }
+  "enabled": true,
+  "chatECNU": {
+    "quotaTtlSeconds": 60,
+    "showSessionCredits": true,
+    "warningPercent": 10,
+    "errorPercent": 2,
+    "peak": { "enabled": true, "multiplier": 2, "startHour": 8, "endHour": 22 }
+  },
+  "openaiCodex": { "enabled": true, "source": "headers", "usageUrl": "", "ttlSeconds": 300 }
 }
 ```
+
+`openaiCodex.source` 取值 `headers`（默认，被动抓 `codex.rate_limits`）、`endpoint`（主动 GET `usageUrl`，默认关闭）、`off`。
 
 命令：
 - `/balance`：立即刷新所有 source 并打印详情（窗口、资源包、reset 时间、本会话消耗明细）
@@ -139,10 +151,10 @@ settings.json（或扩展自己的配置文件）：
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| **M0 骨架** | footer.ts 完整复刻内置三段（含截断/着色/git/扩展状态行），成本段挖空调用 BalanceSource；软链加载 | 与内置 footer 肉眼无差；成本段位置显示占位文本 |
-| **M1 chatECNU** | /quota 拉取+缓存+颜色；branch 累加 credits；`/balance` 命令 | chatECNU 模型下显示"本回 X cr · 余 Y/Z"，数值与 aiconsole 页面对得上 |
-| **M2 Codex 调查** | 按 §5 步骤 1→3 验证数据源，产出结论文档 | 确定 5h/7d 数据拿得到拿不到、怎么拿 |
-| **M3 打磨** | 峰谷重算（§4.2-B）、资源包详情、错误态、配置项 | 峰时消耗显示与官方扣费一致（±缓存误差） |
+| **M0 骨架** | footer.ts 完整复刻内置三段，成本段换成 BalanceSource | 完成：纯函数 + 单测覆盖，与 1.8.0 内置逐条对照 |
+| **M1 chatECNU** | /quota 拉取+缓存+颜色；会话 credits；`/balance` 命令 | 完成：接口实测 200，字段与 EduWork 协议一致 |
+| **M2 Codex 调查** | 验证数据源并实现 | 完成：`codex.rate_limits` 流事件，见 `docs/codex-usage-source.md` |
+| **M3 打磨** | 峰谷重算、资源包详情、错误态、配置项 | 完成：峰谷按消息时间戳修正；资源包/重置时间/错误原因在 `/balance` |
 
 ## 8. 风险清单
 
